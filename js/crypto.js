@@ -1,38 +1,25 @@
 /* ============================================================
    BUBBLES — MESSAGE ENCRYPTION (js/crypto.js)
    ------------------------------------------------------------
-   Схема (как в большинстве соцсетей — шифрование при хранении и
-   передаче, но без завязки на секрет, который может отсутствовать
-   на конкретном устройстве):
+   Новые сообщения используют AES-256-GCM с уникальным 96-битным IV
+   и дополнительными аутентифицируемыми данными (AAD), привязывающими
+   шифротекст к ID сообщения, участникам и полю (текст/изображение).
+   Это защищает от незаметной подмены или перестановки шифротекстов.
 
-   1. У каждой пары собеседников один случайный ключ AES-256-GCM
-      ("ключ переписки"), который создаётся при первом сообщении
-      между ними и лежит в таблице conversation_keys.
+   ВАЖНО О ГРАНИЦАХ ЗАЩИТЫ:
+   Ключ переписки по-прежнему хранится в conversation_keys в Supabase,
+   доступ к строке ограничен RLS. Поэтому владелец инфраструктуры
+   Supabase/БД технически может получить ключ и расшифровать сообщения.
+   Это шифрование на уровне приложения, но НЕ полноценное E2E.
 
-   2. RLS отдаёт строку conversation_keys только двум участникам
-      этой переписки — никому больше. Любое ИХ устройство, где
-      выполнен вход, может прочитать этот ключ в любой момент:
-      не нужно ни помнить отдельную фразу-пароль, ни синхронизировать
-      что-либо между устройствами вручную.
-
-   3. Текст и картинка сообщения шифруются AES-256-GCM со случайным
-      IV на каждое сообщение, используя ключ переписки.
-
-   ВАЖНО: это НЕ end-to-end шифрование в строгом смысле — сервер
-   технически может прочитать ключ переписки (у него есть доступ к
-   базе), а значит и сообщения. Это осознанный компромисс: старая
-   схема (ECDH + фраза-пароль, запертая в IndexedDB устройства)
-   давала настоящий E2E, но если фраза-пароль терялась или
-   сбрасывалась на одном устройстве, переписка переставала
-   расшифровываться на всех остальных, иногда навсегда. Эта схема
-   так не ломается — шифрование остаётся, но никогда не блокирует
-   доставку или чтение сообщений.
+   Старые сообщения с обычным Base64-IV продолжают расшифровываться.
+   Новые IV имеют префикс "v2." и требуют корректного AAD.
    ============================================================ */
 
 const BubblesCrypto = (() => {
-    // partnerId -> Promise<CryptoKey>, cached for the session so we don't
-    // hit the DB on every single message.
     const conversationKeyCache = new Map();
+    const encoder = new TextEncoder();
+    let loggedDecryptNotice = false;
 
     function bufToBase64(buf) {
         const bytes = new Uint8Array(buf);
@@ -42,37 +29,48 @@ const BubblesCrypto = (() => {
     }
 
     function base64ToBuf(b64) {
+        if (typeof b64 !== "string" || !b64) throw new TypeError("Invalid base64 value");
         const binary = atob(b64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         return bytes.buffer;
     }
 
-    // conversation_keys rows are keyed (user1, user2) with user1 < user2 so
-    // both participants always land on the same row regardless of who
-    // initiates the lookup/creation.
     function orderedPair(myId, partnerId) {
         return myId < partnerId ? [myId, partnerId] : [partnerId, myId];
     }
 
+    function cacheKey(myId, partnerId) {
+        return `${myId}:${partnerId}`;
+    }
+
+    function messageAad(context) {
+        if (!context || !context.messageId || !context.senderId || !context.receiverId || !context.field) {
+            throw new Error("Missing message authentication context");
+        }
+        return encoder.encode(JSON.stringify({
+            domain: "bubbles-message",
+            version: 2,
+            messageId: String(context.messageId),
+            senderId: String(context.senderId),
+            receiverId: String(context.receiverId),
+            field: String(context.field)
+        }));
+    }
+
     async function importKeyFromBase64(b64) {
-        return crypto.subtle.importKey("raw", base64ToBuf(b64), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+        const raw = base64ToBuf(b64);
+        if (raw.byteLength !== 32) throw new Error("Invalid AES-256 conversation key length");
+        return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
     }
 
     async function generateKeyBase64() {
         const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-        const raw = await crypto.subtle.exportKey("raw", key);
-        return bufToBase64(raw);
+        return bufToBase64(await crypto.subtle.exportKey("raw", key));
     }
 
-    // Fetches the shared key for this conversation, creating it on first
-    // contact between the two people. If both sides race to create it at
-    // once, the unique (user1,user2) primary key rejects the loser's insert
-    // and we simply re-fetch the row the winner created — either way both
-    // devices converge on the same key without any user action.
     async function fetchOrCreateConversationKeyB64(myId, partnerId) {
         const [user1, user2] = orderedPair(myId, partnerId);
-
         const { data, error } = await sb
             .from("conversation_keys")
             .select("encryption_key")
@@ -86,11 +84,9 @@ const BubblesCrypto = (() => {
         const { error: insertError } = await sb
             .from("conversation_keys")
             .insert({ user1, user2, encryption_key: newKeyB64 });
-
         if (!insertError) return newKeyB64;
 
-        // Someone else's device (the partner, most likely) created the row
-        // first — that's expected under a race, not a failure. Use theirs.
+        // A concurrent device may have created the unique pair first.
         const { data: existing, error: refetchError } = await sb
             .from("conversation_keys")
             .select("encryption_key")
@@ -99,60 +95,67 @@ const BubblesCrypto = (() => {
             .maybeSingle();
         if (refetchError) throw refetchError;
         if (existing?.encryption_key) return existing.encryption_key;
-
         throw insertError;
     }
 
     function getConversationKey(myId, partnerId) {
-        if (!conversationKeyCache.has(partnerId)) {
+        if (!crypto?.subtle || !myId || !partnerId || myId === partnerId) {
+            return Promise.reject(new Error("Secure message encryption is unavailable"));
+        }
+        const cacheId = cacheKey(myId, partnerId);
+        if (!conversationKeyCache.has(cacheId)) {
             conversationKeyCache.set(
-                partnerId,
+                cacheId,
                 fetchOrCreateConversationKeyB64(myId, partnerId)
                     .then(importKeyFromBase64)
                     .catch(err => {
-                        // Don't leave a rejected promise cached — let the next
-                        // attempt (e.g. the next message) try again instead of
-                        // permanently failing for the rest of the session.
-                        conversationKeyCache.delete(partnerId);
+                        conversationKeyCache.delete(cacheId);
                         throw err;
                     })
             );
         }
-        return conversationKeyCache.get(partnerId);
+        return conversationKeyCache.get(cacheId);
     }
 
-    function invalidateConversationKey(partnerId) {
-        conversationKeyCache.delete(partnerId);
+    function invalidateConversationKey(myId, partnerId) {
+        if (partnerId === undefined) {
+            // Backwards-compatible form: the sole argument is a partner ID.
+            for (const key of conversationKeyCache.keys()) {
+                const [cachedMe, cachedPartner] = key.split(":");
+                if (cachedMe === myId || cachedPartner === myId) conversationKeyCache.delete(key);
+            }
+            return;
+        }
+        conversationKeyCache.delete(cacheKey(myId, partnerId));
     }
 
-    async function encryptString(key, plaintext) {
+    async function encryptString(key, plaintext, context) {
+        if (!crypto?.subtle || !key) throw new Error("Secure encryption is unavailable");
         const iv = crypto.getRandomValues(new Uint8Array(12));
+        const aad = messageAad(context);
         const ciphertext = await crypto.subtle.encrypt(
-            { name: "AES-GCM", iv },
+            { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
             key,
-            new TextEncoder().encode(plaintext)
+            encoder.encode(String(plaintext))
         );
-        return { ciphertext: bufToBase64(ciphertext), iv: bufToBase64(iv) };
+        return { ciphertext: bufToBase64(ciphertext), iv: `v2.${bufToBase64(iv)}`, version: 2 };
     }
 
-    let loggedLegacyDecryptNotice = false;
-
-    async function decryptString(key, ciphertextB64, ivB64) {
+    async function decryptString(key, ciphertextB64, ivB64, context) {
         try {
-            const plainBuf = await crypto.subtle.decrypt(
-                { name: "AES-GCM", iv: base64ToBuf(ivB64) },
-                key,
-                base64ToBuf(ciphertextB64)
-            );
-            return new TextDecoder().decode(plainBuf);
+            if (!crypto?.subtle || !key || !ciphertextB64 || !ivB64) return null;
+            const isV2 = ivB64.startsWith("v2.");
+            const ivValue = isV2 ? ivB64.slice(3) : ivB64;
+            const params = { name: "AES-GCM", iv: new Uint8Array(base64ToBuf(ivValue)), tagLength: 128 };
+            // Old rows are decrypted without AAD; v2 rows must have their
+            // original metadata or authentication fails closed.
+            if (isV2) params.additionalData = messageAad(context);
+            const plainBuf = await crypto.subtle.decrypt(params, key, base64ToBuf(ciphertextB64));
+            return new TextDecoder("utf-8", { fatal: true }).decode(plainBuf);
         } catch (e) {
-            // Messages encrypted under the old (pre-conversation_keys) scheme
-            // can never decrypt with today's key — that's expected, not a
-            // fresh bug, so we note it once per session instead of spamming
-            // a full stack trace for every legacy message.
-            if (!loggedLegacyDecryptNotice) {
-                loggedLegacyDecryptNotice = true;
-                console.info("Некоторые старые сообщения зашифрованы прошлой схемой и не расшифровываются — это ожидаемо, не ошибка.");
+            if (!loggedDecryptNotice) {
+                loggedDecryptNotice = true;
+                console.info("Сообщение не прошло проверку шифрования или создано старой схемой.");
             }
             return null;
         }
@@ -163,9 +166,6 @@ const BubblesCrypto = (() => {
         invalidateConversationKey,
         encryptString,
         decryptString,
-        // No per-device unlock step anymore — encryption is always usable
-        // the moment you're logged in. Kept as a function (not a constant)
-        // since app.js calls it like one.
-        isReady: () => true
+        isReady: () => !!(window.isSecureContext && window.crypto?.subtle)
     };
 })();

@@ -999,22 +999,19 @@ async function sendStoryReply(authorId, storyId) {
     const input = document.getElementById("storyReplyInput");
     const text = input?.value.trim();
     if (!text) return;
-    input.value = "";
-
-    const story = db.stories.find(s => s.id === storyId);
     const fullText = `📖 Ответ на историю:\n${text}`;
     const message = { id: uid("message"), from: currentUserId, to: authorId, text: fullText, image: "", createdAt: Date.now(), readAt: null, reactions: [] };
-    db.messages.push(message);
-
-    const row = await buildEncryptedMessageRow(message.id, authorId, fullText, "", new Date(message.createdAt).toISOString());
-    const { error } = await sb.from("messages").insert(row);
-    if (error) {
+    try {
+        const row = await buildEncryptedMessageRow(message.id, authorId, fullText, "", new Date(message.createdAt).toISOString());
+        const { error } = await sb.from("messages").insert(row);
+        if (error) throw error;
+        db.messages.push(message);
+        input.value = "";
+        toast("Ответ отправлен ↪️");
+    } catch (error) {
         console.error(error);
-        db.messages = db.messages.filter(m => m.id !== message.id);
-        toast("Не удалось отправить ответ.");
-        return;
+        toast("Не удалось зашифровать или отправить ответ.");
     }
-    toast("Ответ отправлен ↪️");
 }
 
 // Shown to the story's author — who viewed it and, if they reacted,
@@ -3393,14 +3390,15 @@ async function shareToChat(postId, toUserId){
     db.messages.push(message);
     appendMessageToChat(message, toUserId);
 
-    const row = await buildEncryptedMessageRow(message.id, toUserId, text, "", new Date(message.createdAt).toISOString());
-    const { error } = await sb.from("messages").insert(row);
-    if(error){
+    try {
+        const row = await buildEncryptedMessageRow(message.id, toUserId, text, "", new Date(message.createdAt).toISOString());
+        const { error } = await sb.from("messages").insert(row);
+        if (error) throw error;
+    } catch (error) {
         console.error(error);
         db.messages = db.messages.filter(m => m.id !== message.id);
-        toast("Не удалось отправить пост.");
-        const bubble = document.querySelector(`[data-bubbles-message-id="${message.id}"]`);
-        if(bubble) bubble.remove();
+        toast("Не удалось зашифровать или отправить пост.");
+        document.querySelector(`[data-bubbles-message-id="${message.id}"]`)?.remove();
         return;
     }
     closeBubblesModal();
@@ -5807,7 +5805,7 @@ function renderChat(userId){
                 <small id="chatPartnerStatus" class="chat-partner-status">${isUserOnline(user.lastSeen) ? "🟢 Онлайн" : "⚪ Не в сети"}</small>
             </div>
 
-            <span class="chat-encryption-badge" title="${chatEncrypted ? "Сообщения шифруются" : "Сообщения НЕ шифруются"}">${chatEncrypted ? "🔒" : "🔓"}</span>
+            <span class="chat-encryption-badge" title="Новые сообщения: AES-256-GCM. Ключ находится в Supabase; старые сообщения могут быть незашифрованными. Это не E2E.">${chatEncrypted ? "🔒" : "🔓"}</span>
 
             <button
                 type="button"
@@ -6955,51 +6953,46 @@ function refreshConversationPreview(partnerId) {
     row.replaceWith(wrapper.firstElementChild);
 }
 
-// Builds an encrypted (or, if the key can't be fetched right now,
-// plaintext-fallback) row ready to insert into `messages`. Shared by
-// sendMessage (the chat composer) and shareToChat (sharing a post into a
-// conversation that might not even be open) so both go through the exact
-// same encryption path rather than two copies that could drift apart.
+// Builds an encrypted row ready to insert into `messages`. There is no
+// plaintext fallback: callers must handle key/crypto errors and keep the
+// message local instead of quietly storing private content in the clear.
 async function buildEncryptedMessageRow(id, toUserId, text, image, createdAtIso, replyToId){
+    if (!window.isSecureContext || !window.crypto?.subtle) {
+        throw new Error("Для защищённой отправки нужен HTTPS и Web Crypto.");
+    }
     const row = {
         id,
         sender_id: currentUserId,
         receiver_id: toUserId,
         created_at: createdAtIso,
-        reply_to_id: replyToId || null
+        reply_to_id: replyToId || null,
+        encrypted: true
     };
 
-    let sharedKey = null;
-    try {
-        sharedKey = await BubblesCrypto.getConversationKey(currentUserId, toUserId);
-    } catch (e) {
-        console.error(e);
-    }
+    // Не отправляем сообщение открытым текстом, если ключ недоступен.
+    // Тихий fallback делал значок замка недостоверным и мог сохранять
+    // приватные сообщения в базе без шифрования.
+    const sharedKey = await BubblesCrypto.getConversationKey(currentUserId, toUserId);
+    if (!sharedKey) throw new Error("Не удалось получить ключ переписки.");
 
-    if (sharedKey) {
-        row.encrypted = true;
-        if (text) {
-            const enc = await BubblesCrypto.encryptString(sharedKey, text);
-            row.text = enc.ciphertext;
-            row.iv = enc.iv;
-        } else {
-            row.text = "";
-        }
-        if (image) {
-            const encImg = await BubblesCrypto.encryptString(sharedKey, image);
-            row.image = encImg.ciphertext;
-            row.img_iv = encImg.iv;
-        } else {
-            row.image = "";
-        }
+    if (text) {
+        const enc = await BubblesCrypto.encryptString(sharedKey, text, {
+            messageId: id, senderId: currentUserId, receiverId: toUserId, field: "text"
+        });
+        row.text = enc.ciphertext;
+        row.iv = enc.iv;
     } else {
-        // Не удалось получить/создать ключ переписки прямо сейчас — не
-        // блокируем отправку, отправляем открытым текстом, как раньше.
-        row.encrypted = false;
-        row.text = text;
-        row.image = image;
+        row.text = "";
     }
-
+    if (image) {
+        const encImg = await BubblesCrypto.encryptString(sharedKey, image, {
+            messageId: id, senderId: currentUserId, receiverId: toUserId, field: "image"
+        });
+        row.image = encImg.ciphertext;
+        row.img_iv = encImg.iv;
+    } else {
+        row.image = "";
+    }
     return row;
 }
 
@@ -7010,30 +7003,35 @@ async function sendMessage(event, userId) {
     const input = document.getElementById("messageInput");
     const text = input.value.trim();
     const image = selectedMessageImage || "";
-    if (!text && !image)
-        return;
-    input.value = "";
-    removeMessageImage();
+    if (!text && !image) return;
+
     const replyToId = replyingToMessageId;
-    cancelReplyToMessage();
-    // Shown locally right away in plaintext — we already know the plaintext,
-    // no need to round-trip through decryption for our own optimistic bubble.
-    const message = { id: uid("message"), from: currentUserId, to: userId, text, image, replyToId, createdAt: Date.now(), readAt: null, reactions: [] };
+    const message = {
+        id: uid("message"), from: currentUserId, to: userId, text, image,
+        replyToId, createdAt: Date.now(), readAt: null, reactions: []
+    };
     db.messages.push(message);
     appendMessageToChat(message, userId);
     haptic("tap");
 
-    const row = await buildEncryptedMessageRow(message.id, userId, text, image, new Date(message.createdAt).toISOString(), replyToId);
-
-    const { error } = await sb.from("messages").insert(row);
-    if (error) {
-        console.error(error);
+    try {
+        const row = await buildEncryptedMessageRow(
+            message.id, userId, text, image,
+            new Date(message.createdAt).toISOString(), replyToId
+        );
+        const { error } = await sb.from("messages").insert(row);
+        if (error) throw error;
+    } catch (error) {
+        console.error("Secure message send failed:", error);
         db.messages = db.messages.filter(m => m.id !== message.id);
-        toast("Не удалось отправить сообщение.");
-        const bubble = document.querySelector(`[data-bubbles-message-id="${message.id}"]`);
-        if (bubble) bubble.remove();
+        document.querySelector(`[data-bubbles-message-id="${message.id}"]`)?.remove();
+        toast("Не удалось зашифровать или отправить. Сообщение не отправлено.");
         return;
     }
+
+    input.value = "";
+    removeMessageImage();
+    cancelReplyToMessage();
     recomputeAchievements();
 }
 
@@ -7056,17 +7054,18 @@ async function saveEditedMessage(userId) {
     cancelEditMessage();
     refreshMessageBubbleInPlace(messageId);
 
-    const row = await buildEncryptedMessageRow(messageId, userId, newText, "", new Date(message.createdAt).toISOString(), message.replyToId);
-    const { error } = await sb.from("messages")
-        .update({ text: row.text, iv: row.iv || null, encrypted: row.encrypted, edited_at: new Date(message.editedAt).toISOString() })
-        .eq("id", messageId);
-
-    if (error) {
+    try {
+        const row = await buildEncryptedMessageRow(messageId, userId, newText, "", new Date(message.createdAt).toISOString(), message.replyToId);
+        const { error } = await sb.from("messages")
+            .update({ text: row.text, iv: row.iv || null, encrypted: row.encrypted, edited_at: new Date(message.editedAt).toISOString() })
+            .eq("id", messageId);
+        if (error) throw error;
+    } catch (error) {
         console.error(error);
         message.text = prevText;
         message.editedAt = prevEditedAt;
         refreshMessageBubbleInPlace(messageId);
-        toast("Не удалось сохранить изменения.");
+        toast("Не удалось зашифровать или сохранить изменения.");
     }
 }
 
@@ -7127,13 +7126,15 @@ async function forwardMessageTo(messageId, toUserId) {
     db.messages.push(message);
     appendMessageToChat(message, toUserId);
 
-    const row = await buildEncryptedMessageRow(message.id, toUserId, original.text, original.image, new Date(message.createdAt).toISOString());
-    const { error } = await sb.from("messages").insert(row);
-    if (error) {
+    try {
+        const row = await buildEncryptedMessageRow(message.id, toUserId, original.text, original.image, new Date(message.createdAt).toISOString());
+        const { error } = await sb.from("messages").insert(row);
+        if (error) throw error;
+    } catch (error) {
         console.error(error);
         db.messages = db.messages.filter(m => m.id !== message.id);
         document.querySelector(`[data-bubbles-message-id="${message.id}"]`)?.remove();
-        toast("Не удалось переслать сообщение.");
+        toast("Не удалось зашифровать или переслать сообщение.");
         return;
     }
     toast("Переслано ↪️");
@@ -9464,11 +9465,15 @@ async function rowToMessage(row) {
         }
         if (sharedKey) {
             if (text) {
-                const decrypted = await BubblesCrypto.decryptString(sharedKey, text, row.iv);
+                const decrypted = await BubblesCrypto.decryptString(sharedKey, text, row.iv, {
+                    messageId: row.id, senderId: row.sender_id, receiverId: row.receiver_id, field: "text"
+                });
                 text = decrypted === null ? "🔒 Сообщение недоступно (старое шифрование)" : decrypted;
             }
             if (image) {
-                const decryptedImage = await BubblesCrypto.decryptString(sharedKey, image, row.img_iv);
+                const decryptedImage = await BubblesCrypto.decryptString(sharedKey, image, row.img_iv, {
+                    messageId: row.id, senderId: row.sender_id, receiverId: row.receiver_id, field: "image"
+                });
                 image = decryptedImage === null ? "" : decryptedImage;
             }
         } else {

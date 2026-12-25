@@ -23,13 +23,22 @@ const CALL_QUALITY_PRESETS = {
     fhd: { label: "Full HD (1080p)", width: 1920, height: 1080, frameRate: 30, videoBitrate: 3_500_000, screenBitrate: 5_000_000 }
 };
 
-const CALL_AUDIO_BITRATE = 128_000; // opus, бит/с — заметно лучше дефолтных ~32кбит/с
+const CALL_AUDIO_BITRATE = 64_000; // Opus: хороший баланс разборчивости и устойчивости на мобильной сети
 const CALL_RING_TIMEOUT_MS = 45_000;
 
-const CALL_ICE_SERVERS = [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:global.stun.twilio.com:3478" }
-];
+// Для части сетей одного STUN недостаточно. Владелец проекта может
+// задать временные TURN credentials в js/call-config.js. Не помещай туда
+// постоянный секрет: этот файл загружается в браузер и доступен посетителям.
+const CALL_ICE_SERVERS = (() => {
+    const configured = Array.isArray(window.BUBBLES_TURN_SERVERS)
+        ? window.BUBBLES_TURN_SERVERS.filter(server => server && server.urls && /^turns?:/i.test([].concat(server.urls)[0]))
+        : [];
+    return [
+        ...configured,
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:global.stun.twilio.com:3478" }
+    ];
+})();
 
 function loadCallSettings() {
     try {
@@ -55,6 +64,7 @@ function saveCallSettings() {
 
 let callSettings = loadCallSettings();
 let ringChannel = null; // персональный канал "мне звонят", живёт всё время, пока открыт сайт
+let incomingInviteValidation = false;
 
 // status: "idle" | "calling" (я звоню, жду ответа) | "ringing" (мне звонят)
 //       | "connected" (собеседник взял трубку)
@@ -105,9 +115,11 @@ function initCallSignaling() {
     ringChannel = sb.channel("call-ring-" + currentUserId)
         .on("broadcast", { event: "invite" }, ({ payload }) => handleIncomingInvite(payload))
         .on("broadcast", { event: "cancel" }, ({ payload }) => {
+            if (payload?.from !== callState.remoteUserId) return;
             if (callState.status === "ringing" && callState.callId === payload?.callId) endCallLocally("Звонок отменён.");
         })
         .on("broadcast", { event: "decline" }, ({ payload }) => {
+            if (payload?.from !== callState.remoteUserId) return;
             if (callState.status !== "calling" || callState.callId !== payload?.callId) return;
             endCallLocally(
                 payload.reason === "busy" ? "Собеседник сейчас на другом звонке."
@@ -135,16 +147,33 @@ function sendRingEvent(userId, event, payload) {
     } catch (e) { console.error("Не удалось отправить сигнал звонка:", event, e); }
 }
 
-function handleIncomingInvite(payload) {
+async function handleIncomingInvite(payload) {
     const callId = safeId(payload?.callId);
     const from = safeId(payload?.from);
-    // Битый/поддельный payload (в broadcast может прийти что угодно) не
-    // должен ронять ринг-экран и уж тем более подставляться в разметку.
-    if (!callId || !from || from === currentUserId) return;
+    const inviteRowId = safeId(payload?.inviteRowId);
+    // Одного broadcast недостаточно: проверяем, что в базе есть созданное
+    // текущим пользователем приглашение именно от этого звонящего.
+    if (!callId || !from || !inviteRowId || from === currentUserId || incomingInviteValidation) return;
+    incomingInviteValidation = true;
+    try {
+        const { data: invite, error } = await sb.from("call_invites")
+            .select("id,call_id,caller_id,callee_id,status")
+            .eq("id", inviteRowId)
+            .eq("call_id", callId)
+            .eq("caller_id", from)
+            .eq("callee_id", currentUserId)
+            .maybeSingle();
+        if (error || !invite || invite.status !== "ringing") return;
+    } catch (error) {
+        console.error("Не удалось проверить приглашение на звонок:", error);
+        return;
+    } finally {
+        incomingInviteValidation = false;
+    }
 
     if (callState.status !== "idle") {
         // Уже на другом звонке — сразу "занято", не мучаем модалкой.
-        sendRingEvent(from, "decline", { callId, reason: "busy" });
+        sendRingEvent(from, "decline", { callId, from: currentUserId, reason: "busy" });
         return;
     }
 
@@ -153,7 +182,7 @@ function handleIncomingInvite(payload) {
     callState.remoteUserId = from;
     callState.remoteName = payload.name || "Кто-то";
     callState.remoteAvatar = payload.avatar || "";
-    callState.inviteRowId = safeId(payload.inviteRowId) || null;
+    callState.inviteRowId = inviteRowId;
 
     playRingtone();
     renderIncomingCallModal();
@@ -162,7 +191,7 @@ function handleIncomingInvite(payload) {
         if (callState.status !== "ringing") return;
         // Сообщаем звонящему, что трубку не взяли — иначе он висит в
         // "Звоним…" до собственного таймаута.
-        sendRingEvent(callState.remoteUserId, "decline", { callId: callState.callId, reason: "timeout" });
+        sendRingEvent(callState.remoteUserId, "decline", { callId: callState.callId, from: currentUserId, reason: "timeout" });
         markCallInviteStatus("missed");
         endCallLocally("Пропущенный звонок.");
     }, CALL_RING_TIMEOUT_MS);
@@ -192,6 +221,16 @@ async function startDirectCall(partnerId) {
 
     const me = getUser(currentUserId);
     const callId = (crypto.randomUUID ? crypto.randomUUID() : (Date.now() + "-" + Math.random().toString(36).slice(2)));
+    const inviteRowId = (crypto.randomUUID ? crypto.randomUUID() : uid("callinvite"));
+    const { error: inviteError } = await sb.from("call_invites").insert({
+        id: inviteRowId, call_id: callId, caller_id: currentUserId, callee_id: partnerId
+    });
+    if (inviteError) {
+        console.error("call_invites insert failed:", inviteError);
+        stopMicStream(localStream);
+        toast("Не удалось создать приглашение на звонок. Попробуй ещё раз.");
+        return;
+    }
 
     callState.status = "calling";
     callState.callId = callId;
@@ -209,17 +248,10 @@ async function startDirectCall(partnerId) {
     // status === "calling"), а модалка "Звоним…" висела до перезагрузки.
     joinCallChannel(callId, partnerId, { caller: true });
 
-    // Reaches the callee even if their app isn't open to receive the
-    // broadcast below — this insert fires a push notification via a
-    // Database Webhook (see supabase/functions/send-push). Fire-and-forget:
-    // a call ringing successfully in front of them right now shouldn't be
-    // held up by this. inviteRowId rides along in the broadcast payload
-    // too, so the CALLEE'S side can also update this same row's status
-    // (accept/decline) — they never inserted it themselves.
-    const inviteRowId = uid("callinvite");
+    // The invite row already exists before the broadcast is sent. The
+    // receiving side checks this row, so a forged realtime payload alone
+    // cannot open an incoming-call screen.
     callState.inviteRowId = inviteRowId;
-    sb.from("call_invites").insert({ id: inviteRowId, call_id: callId, caller_id: currentUserId, callee_id: partnerId })
-        .then(({ error }) => { if (error) console.error("call_invites insert failed:", error); });
 
     sendRingEvent(partnerId, "invite", {
         callId,
@@ -233,7 +265,7 @@ async function startDirectCall(partnerId) {
 
     callState.ringTimeout = setTimeout(() => {
         if (callState.status !== "calling") return;
-        sendRingEvent(partnerId, "cancel", { callId });
+        sendRingEvent(partnerId, "cancel", { callId, from: currentUserId });
         markCallInviteStatus("missed");
         endCallLocally("Абонент не отвечает.");
     }, CALL_RING_TIMEOUT_MS);
@@ -249,7 +281,7 @@ function markCallInviteStatus(status) {
 
 function cancelOutgoingCall() {
     if (callState.status !== "calling") return;
-    sendRingEvent(callState.remoteUserId, "cancel", { callId: callState.callId });
+    sendRingEvent(callState.remoteUserId, "cancel", { callId: callState.callId, from: currentUserId });
     markCallInviteStatus("cancelled");
     endCallLocally();
 }
@@ -284,7 +316,7 @@ async function acceptIncomingCall() {
 
 function declineIncomingCall() {
     if (callState.status !== "ringing") return;
-    sendRingEvent(callState.remoteUserId, "decline", { callId: callState.callId });
+    sendRingEvent(callState.remoteUserId, "decline", { callId: callState.callId, from: currentUserId });
     markCallInviteStatus("declined");
     stopRingtone();
     closeBubblesModal();
@@ -298,7 +330,7 @@ function declineIncomingCall() {
 function joinCallChannel(callId, partnerId, { caller = false } = {}) {
     const channel = sb.channel("call:" + callId)
         .on("broadcast", { event: "signal" }, ({ payload }) => {
-            if (payload?.to !== currentUserId) return;
+            if (payload?.to !== currentUserId || payload?.from !== callState.remoteUserId) return;
             handleSignal(payload.data);
         })
         .on("broadcast", { event: "ready" }, ({ payload }) => {
@@ -395,7 +427,12 @@ function handlePeerReady() {
 }
 
 function setupPeerConnection() {
-    const pc = new RTCPeerConnection({ iceServers: CALL_ICE_SERVERS });
+    const pc = new RTCPeerConnection({
+        iceServers: CALL_ICE_SERVERS,
+        iceCandidatePoolSize: 4,
+        bundlePolicy: "max-bundle",
+        rtcpMuxPolicy: "require"
+    });
     callState.pc = pc;
 
     callState.localStream?.getTracks().forEach(track => {
@@ -459,6 +496,14 @@ function setupPeerConnection() {
 
         if (state === "disconnected") {
             showReconnectingBanner();
+            // A short network switch (Wi-Fi <-> mobile) often resolves by
+            // itself. Give it a moment, then ask ICE to gather a fresh route.
+            if (reconnectFailTimeout) clearTimeout(reconnectFailTimeout);
+            reconnectFailTimeout = setTimeout(() => {
+                if (callState.pc === pc && pc.connectionState === "disconnected") {
+                    attemptIceRestart(pc);
+                }
+            }, 3500);
         }
 
         if (state === "failed") {
@@ -657,6 +702,77 @@ function endCallLocally(toastMessage) {
     renderCallBar();
     if (toastMessage && wasStatus !== "idle") toast(toastMessage);
 }
+
+
+let lastCallSecurityCode = "";
+
+function extractDtlsFingerprint(sdp) {
+    if (!sdp) return "";
+    const matches = [...sdp.matchAll(/^a=fingerprint:(sha-\d+)\s+([0-9A-F:]+)\s*$/gim)];
+    if (!matches.length) return "";
+    const normalized = matches
+        .map(match => `${match[1].toLowerCase()}:${match[2].replaceAll(":", "").toLowerCase()}`)
+        .sort();
+    return normalized[0] || "";
+}
+
+async function showCallSecurityCode() {
+    const pc = callState?.pc;
+    if (!pc || pc.connectionState !== "connected" || !pc.localDescription?.sdp || !pc.remoteDescription?.sdp) {
+        toast("Код проверки появится после установления соединения.");
+        return;
+    }
+    const localFingerprint = extractDtlsFingerprint(pc.localDescription.sdp);
+    const remoteFingerprint = extractDtlsFingerprint(pc.remoteDescription.sdp);
+    if (!localFingerprint || !remoteFingerprint || !window.crypto?.subtle) {
+        toast("Браузер не предоставил данные для проверки соединения.");
+        return;
+    }
+    try {
+        // Both participants sort the same two DTLS certificate fingerprints,
+        // so an honest end-to-end connection produces the same short code.
+        const canonical = [localFingerprint, remoteFingerprint].sort().join("|");
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
+        lastCallSecurityCode = Array.from(digest.slice(0, 6), byte => byte.toString(16).padStart(2, "0").toUpperCase()).join("").match(/.{1,4}/g).join(" ");
+        showBubblesModal(`
+            <div class="call-security-modal">
+                <div class="call-security-modal-icon">🔐</div>
+                <h3>Код проверки звонка</h3>
+                <p class="muted">Сравните этот код с кодом собеседника по отдельному доверенному каналу связи.</p>
+                <div class="call-security-code">${lastCallSecurityCode}</div>
+                <p class="call-security-warning">Коды должны полностью совпасть. Если они разные, завершите звонок и не сообщайте конфиденциальную информацию. Сам по себе показ одинакового кода не означает, что собеседник уже проверил ваш код.</p>
+                <div class="call-security-actions">
+                    <button class="secondary" type="button" onclick="copyCallSecurityCode()">Скопировать код</button>
+                    <button class="primary" type="button" onclick="closeBubblesModal()">Понятно</button>
+                </div>
+            </div>
+        `);
+    } catch (error) {
+        console.error("Could not generate call verification code:", error);
+        toast("Не удалось сформировать код проверки.");
+    }
+}
+
+async function copyCallSecurityCode() {
+    if (!lastCallSecurityCode) return;
+    try {
+        await navigator.clipboard.writeText(lastCallSecurityCode);
+        toast("Код скопирован.");
+    } catch (error) {
+        toast("Не удалось скопировать код. Выдели его вручную.");
+    }
+}
+
+window.addEventListener("online", () => {
+    const pc = callState?.pc;
+    if (!pc || callState.status !== "connected") return;
+    if (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed") {
+        showReconnectingBanner();
+        setTimeout(() => {
+            if (callState.pc === pc && pc.connectionState !== "connected") attemptIceRestart(pc);
+        }, 700);
+    }
+});
 
 /* ------------------------------------------------------------
    ТАЙМЕР РАЗГОВОРА
@@ -1048,7 +1164,7 @@ function renderCallBar() {
     bar.classList.toggle("expanded", expanded);
 
     topEl.innerHTML = `
-        <div class="call-bar-title">📞 ${escapeHtml(callState.remoteName)}<span id="callBarTimer" class="call-bar-timer">${formatCallTimer()}</span></div>
+        <div class="call-bar-title">📞 ${escapeHtml(callState.remoteName)}<button type="button" class="call-security-indicator" onclick="showCallSecurityCode()" title="Показать код проверки DTLS-соединения">🔒 Проверить</button><span id="callBarTimer" class="call-bar-timer">${formatCallTimer()}</span></div>
         ${tileDefs.length ? `<button class="call-btn call-btn-expand" onclick="toggleCallExpanded()" title="${expanded ? "Свернуть" : "Развернуть на весь экран"}">${expanded ? "⤡" : "⤢"}</button>` : ""}
         <button class="call-btn call-btn-leave" onclick="hangUpCall()" title="Завершить">✕</button>
     `;
@@ -1357,6 +1473,7 @@ async function renderCallSettingsPageSection() {
         <div class="card" style="margin-bottom:16px;">
             <strong>📞 Звонки</strong>
             <p class="muted" style="margin:6px 0 10px;">Настрой микрофон, камеру и качество заранее — не обязательно ждать звонка.</p>
+            <div class="call-security-note"><strong>🔒 Защита звонка</strong><span>Аудио и видео передаются через WebRTC с DTLS-SRTP. Это шифрует медиапоток между участниками, включая соединение через TURN. Сигналинг проходит через Supabase. В активном звонке нажми «🔒 Проверить» и сравни код с собеседником по отдельному доверенному каналу, чтобы заметить возможную подмену сертификата.</span></div>
 
             ${labelsHidden ? `
                 <button class="secondary" type="button" onclick="requestCallDeviceAccessAndRefresh()" style="margin-bottom:12px;">
