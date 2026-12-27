@@ -185,44 +185,25 @@ function startEmojiQuiz() {
     render();
 }
 
-/* ---------- ВНЕДРЕНИЕ В UI ---------- */
-// Добавляем кнопки в сайдбар (десктоп) и в «Ещё» (мобильный) — через делегирование.
+/* ---------- УБРАННЫЕ ПРОМО-БЛОКИ ---------- */
+// Не добавляем в ленту «Пузырь дня», случайный профиль и игровые кнопки.
+// Очистка оставлена на случай, если старая версия успела добавить эти узлы.
 function injectFunButtons() {
-    // Feed: добавляем ряд кнопок над лентой, если ещё нет.
-    const feedTitle = document.querySelector("#page .section-title");
-    if (feedTitle && !document.getElementById("funRow")) {
-        const row = document.createElement("div");
-        row.id = "funRow";
-        row.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 12px;";
-        row.innerHTML = `
-            <button class="secondary" onclick="openFortuneCookie()" style="flex:1;min-width:120px;">🍪 Пузырёк удачи</button>
-            <button class="secondary" onclick="spinRandomPost()" style="flex:1;min-width:120px;">🎰 Рулетка</button>
-            <button class="secondary" onclick="startEmojiQuiz()" style="flex:1;min-width:120px;">🎯 Угадай эмодзи</button>
-        `;
-        feedTitle.insertAdjacentElement("afterend", row);
-    }
-    // Серия входов — показываем на профиле.
-    const profileName = document.querySelector("#page .profile-name");
-    if (profileName && !document.getElementById("streakBadge")) {
-        const badge = document.createElement("span");
-        badge.id = "streakBadge";
-        badge.innerHTML = loginStreakBadgeHtml();
-        profileName.appendChild(badge);
-    }
+    document.getElementById("funRow")?.remove();
+    document.getElementById("bubbleOfDay")?.remove();
+    document.getElementById("streakBadge")?.remove();
 }
 
-// Инжектим при каждом navigate.
+// На переходах между страницами также удаляем устаревшие промо-блоки.
 const _origNavigateFun = (typeof navigate === "function") ? navigate : null;
 if (_origNavigateFun) {
     navigate = function (page, id) {
-        const r = _origNavigateFun(page, id);
+        const result = _origNavigateFun(page, id);
         setTimeout(injectFunButtons, 50);
-        return r;
+        return result;
     };
     window.navigate = navigate;
 }
-
-// Инжектим и при первом рендере.
 setTimeout(injectFunButtons, 1500);
 
 /* ---------- ПЛАВАЮЩИЕ РЕАКЦИИ ---------- */
@@ -292,19 +273,6 @@ function bubbleOfTheDayHtml() {
     `;
 }
 
-/* ---------- ВНЕДРЕНИЕ ---------- */
-const _injectFunButtonsExtra = injectFunButtons;
-injectFunButtons = function () {
-    _injectFunButtonsExtra();
-    // Добавляем «Пузырь дня» и кнопку случайного профиля в ленту.
-    const feedTitle = document.querySelector("#page .section-title");
-    if (feedTitle && !document.getElementById("bubbleOfDay")) {
-        const wrap = document.createElement("div");
-        wrap.id = "bubbleOfDay";
-        wrap.innerHTML = bubbleOfTheDayHtml() + `<div style="display:flex;gap:8px;margin:0 0 12px;"><button class="secondary" onclick="openRandomProfile()" style="flex:1;">🎲 Случайный профиль</button></div>`;
-        feedTitle.insertAdjacentElement("afterend", wrap);
-    }
-};
-
-// re-export
-Object.assign(window, { floatReaction, openRandomProfile, bubbleOfTheDay, bubbleOfTheDayHtml });
+/* ---------- ЭКСПОРТ ---------- */
+// Реакции остаются; мини-игры не добавляются в интерфейс автоматически.
+Object.assign(window, { floatReaction });
